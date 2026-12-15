@@ -1,0 +1,35 @@
+# DRAFT composite action. Not pushed, untested on GitHub.
+# Usage (in a Lean repo that has sorry-detect checked out or vendored at ${{ github.action_path }}):
+#   - uses: actions/checkout@v4
+#   - uses: <owner>/sorry-detect-cli@<sha>
+#     with: { config: sorry-detect.toml }
+name: sorry-detect
+description: Run `#print axioms` on Lean declarations and fail if any use axioms outside an allowlist.
+inputs:
+  config:
+    description: Path to a sorry-detect TOML config (project, module, decls, allow).
+    required: false
+    default: sorry-detect.toml
+  working-directory:
+    description: Directory to run in (config paths are relative to it).
+    required: false
+    default: "."
+runs:
+  using: composite
+  steps:
+    - name: Install elan
+      shell: bash
+      run: |
+        if ! command -v lake >/dev/null 2>&1; then
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        fi
+    - name: Run sorry-detect
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SD_CONFIG: ${{ inputs.config }}
+      run: |
+        export PATH="$HOME/.elan/bin:$PATH"
+        python3 "${{ github.action_path }}/sorry-detect" --config "$SD_CONFIG"

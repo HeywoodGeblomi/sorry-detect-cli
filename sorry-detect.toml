@@ -1,0 +1,8 @@
+# Example config for `sorry-detect --config sorry-detect.toml`
+# Paths are relative to where you run the command.
+project = "testdata/a"          # Lean project directory (has lakefile + lean-toolchain)
+module = "MplusChain"           # module imported to look up `decls`
+decls = ["LucasMplus.A_eig"]    # declarations to check
+# all_theorems = ["MplusChain"] # or: check every theorem declared in these modules
+# allow = []                    # extra allowed axioms (added to propext, Classical.choice, Quot.sound)
+# build_targets = []            # extra `lake build` targets if the module is not a default target

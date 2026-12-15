@@ -1,0 +1,60 @@
+# DRAFT. Not pushed, not run on GitHub. Untested outside this box.
+name: sorry-detect
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: sorry-detect (#print axioms allowlist)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Draft uses a version tag. Before real use, pin to a full commit SHA.
+      - uses: actions/checkout@v4
+
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build the project
+        # The project and its toolchain come from `project` in sorry-detect.toml
+        # (its lean-toolchain file picks the Lean version).
+        run: |
+          project=$(python3 -c "import tomllib;print(tomllib.load(open('sorry-detect.toml','rb')).get('project','.'))")
+          cd "$project" && lake build
+
+      - name: Run sorry-detect
+        # Exit 1 = extra trust found, exit 2 = tool/build error. Either fails the check.
+        run: python3 ./sorry-detect --no-build --config sorry-detect.toml
+
+      - name: Run sorry-detect (JSON report)
+        if: always()
+        run: python3 ./sorry-detect --no-build --json --config sorry-detect.toml > sorry-detect-report.json || true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sorry-detect-report
+          path: sorry-detect-report.json
+
+  self-test:
+    name: sorry-detect self-test (6 blind cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: python3 tests/run_tests.py

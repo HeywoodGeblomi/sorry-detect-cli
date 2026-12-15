@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""sorry-detect v0.1.0-draft
+
+Runs `#print axioms` on Lean 4 declarations and flags any axiom that is not on
+an allowlist (sorryAx, user axioms, native_decide axioms, ...).
+Python 3 standard library only. See README.md for what this does NOT check.
+
+Exit codes: 0 = all clean, 1 = some declaration uses extra trust,
+            2 = tool or build error (including an unknown declaration name).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "0.1.0-draft"
+DEFAULT_ALLOW = ["propext", "Classical.choice", "Quot.sound"]
+
+# Axiom names that can never be allowlisted.
+NEVER_ALLOW = {"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"}
+
+MARK = "@@SD-BEGIN"
+THM = "@@SD-THM"
+
+# Advisory scan only. Never changes the verdict.
+ADVISORY_RE = re.compile(
+    r"\bsorry\b|\badmit\b|\baxiom\b|native_decide|implemented_by|\bextern\b"
+    r"|\bunsafe\b|debug\.skipKernelTC"
+)
+ADVISORY_SKIP_DIRS = {".lake", "lake-packages", ".git"}
+
+DECL_RE = re.compile(r"^[^\s\x00-\x1f]+$")
+MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
+
+
+class ToolError(Exception):
+    pass
+
+
+def classify(axiom):
+    """Return a short label for why an axiom counts as extra trust."""
+    if axiom == "sorryAx":
+        return "sorry"
+    if axiom in ("Lean.ofReduceBool", "Lean.trustCompiler"):
+        return "native_decide"
+    if "._native." in axiom or ".native_decide.ax_" in axiom:
+        return "native_decide"
+    return "user_axiom"
+
+
+def check_names(decls, module):
+    for d in decls:
+        if not DECL_RE.match(d) or "--" in d or "/-" in d:
+            raise ToolError("refusing odd declaration name: %r" % d)
+    if module is not None and not MODULE_RE.match(module):
+        raise ToolError("refusing odd module name: %r" % module)
+
+
+def run(cmd, cwd, timeout):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True,
+                           timeout=timeout)
+    except FileNotFoundError:
+        raise ToolError("command not found: %s (is elan/lake on PATH?)" % cmd[0])
+    except subprocess.TimeoutExpired:
+        raise ToolError("timeout after %ss: %s" % (timeout, " ".join(cmd)))
+    return p.returncode, p.stdout
+
+
+def lake_build(project, targets, timeout):
+    cmd = ["lake", "build"] + list(targets)
+    rc, out = run(cmd, project, timeout)
+    if rc != 0:
+        raise ToolError("`%s` failed (exit %d):\n%s" % (" ".join(cmd), rc, out.strip()))
+
+
+def lean_file(imports, body):
+    return "".join("import %s\n" % i for i in imports) + body
+
+
+def run_lean(project, text, timeout):
+    fd, path = tempfile.mkstemp(suffix=".lean", prefix="sorry_detect_")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        return run(["lake", "env", "lean", path], project, timeout)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def list_theorems(project, module, timeout):
+    body = (
+        'open Lean Elab Command in\n'
+        'run_cmd do\n'
+        '  let env ← getEnv\n'
+        '  let some idx := env.getModuleIdx? `%s | throwError "module not found: %s"\n'
+        '  let md := env.header.moduleData[idx.toNat]!\n'
+        '  for n in md.constNames, ci in md.constants do\n'
+        '    if ci matches .thmInfo _ && !n.isInternalDetail then\n'
+        '      logInfo m!"%s {n.toString}"\n'
+    ) % (module, module, THM)
+    rc, out = run_lean(project, lean_file(["Lean", module], body), timeout)
+    names = []
+    for line in out.splitlines():
+        if line.startswith(THM + " "):
+            names.append(line[len(THM) + 1:].strip())
+    if re.search(r":\d+:\d+: error", out) or (rc != 0 and not names):
+        raise ToolError("could not list theorems of %s:\n%s" % (module, out.strip()))
+    return names
+
+
+AX_RE = re.compile(r"depends on axioms: \[(.*?)\]", re.S)
+NOAX_RE = re.compile(r"does not depend on any axioms")
+
+
+def parse_segment(seg):
+    """Parse the Lean output belonging to one #print axioms.
+    Returns (axioms or None, error text or None)."""
+    if re.search(r":\d+:\d+: error", seg) or re.search(r"^error", seg, re.M):
+        return None, seg.strip()
+    m = AX_RE.search(seg)
+    if m:
+        axs = [a.strip() for a in m.group(1).replace("\n", " ").split(",") if a.strip()]
+        return axs, None
+    if NOAX_RE.search(seg):
+        return [], None
+    return None, "unrecognised Lean output: %r" % seg.strip()
+
+
+def print_axioms(project, module, decls, timeout):
+    body = ""
+    for i, d in enumerate(decls):
+        body += '#eval IO.println "%s %d"\n#print axioms %s\n' % (MARK, i, d)
+    imports = [module] if module else []
+    rc, out = run_lean(project, lean_file(imports, body), timeout)
+    parts = re.split(r"^%s (\d+)\s*$" % re.escape(MARK), out, flags=re.M)
+    head = parts[0]
+    if re.search(r":\d+:\d+: error", head) or len(parts) < 1 + 2 * len(decls):
+        raise ToolError("Lean failed before checking declarations:\n%s" % out.strip())
+    segs = {}
+    for j in range(1, len(parts) - 1, 2):
+        segs[int(parts[j])] = parts[j + 1]
+    return [parse_segment(segs.get(i, "")) for i in range(len(decls))]
+
+
+def advisory_scan(project, max_hits=200):
+    hits = []
+    for root, dirs, files in os.walk(project):
+        dirs[:] = sorted(d for d in dirs if d not in ADVISORY_SKIP_DIRS)
+        for fn in sorted(files):
+            if not fn.endswith(".lean"):
+                continue
+            p = os.path.join(root, fn)
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    for ln, line in enumerate(f, 1):
+                        m = ADVISORY_RE.search(line)
+                        if m:
+                            hits.append({"file": os.path.relpath(p, project), "line": ln,
+                                         "match": m.group(0), "text": line.rstrip()[:200]})
+            except OSError:
+                pass
+    return {"note": "ADVISORY ONLY: text search, not proof. Never changes the verdict.",
+            "total_hits": len(hits), "hits": hits[:max_hits]}
+
+
+def load_config(path):
+    try:
+        import tomllib
+    except ImportError:
+        raise ToolError("--config needs Python 3.11+ (tomllib)")
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, ValueError) as e:
+        raise ToolError("cannot read config %s: %s" % (path, e))
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        prog="sorry-detect",
+        description="Run `#print axioms` on Lean declarations and flag extra trust.")
+    ap.add_argument("decls", nargs="*", metavar="DECL", help="declaration names, e.g. LucasMplus.A_eig")
+    ap.add_argument("--project", default=None, help="Lean project directory (default: .)")
+    ap.add_argument("--module", default=None,
+                    help="module to import for DECLs (default: first lean_lib/root module if given by --config, else none)")
+    ap.add_argument("--all-theorems", action="append", default=[], metavar="MODULE",
+                    help="check every theorem declared in MODULE (repeatable)")
+    ap.add_argument("--allow", action="append", default=[], metavar="AXIOM",
+                    help="extra allowed axiom (repeatable; added to the default allowlist)")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--config", default=None, help="TOML config (see sorry-detect.toml)")
+    ap.add_argument("--no-build", action="store_true", help="skip `lake build`")
+    ap.add_argument("--build-target", action="append", default=[], help="lake target (repeatable)")
+    ap.add_argument("--no-advisory", action="store_true", help="skip the advisory source scan")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds per Lean/lake command")
+    ap.add_argument("--version", action="version", version="sorry-detect " + VERSION)
+    return ap.parse_args(argv)
+
+
+def execute(args):
+    cfg = load_config(args.config) if args.config else {}
+    project = args.project or cfg.get("project") or "."
+    project = os.path.abspath(project)
+    if not os.path.isdir(project):
+        raise ToolError("project directory not found: %s" % project)
+    if shutil.which("lake") is None:
+        raise ToolError("`lake` not found on PATH (install elan, or add ~/.elan/bin)")
+    allow = DEFAULT_ALLOW + list(cfg.get("allow", [])) + list(args.allow)
+    bad = sorted(set(allow) & NEVER_ALLOW)
+    if bad or any(classify(a) == "native_decide" for a in allow):
+        raise ToolError("these axioms cannot be allowlisted: %s" % ", ".join(bad or allow))
+    allow = list(dict.fromkeys(allow))
+    module = args.module or cfg.get("module")
+    all_mods = args.all_theorems + list(cfg.get("all_theorems", []))
+    decls = list(args.decls) + list(cfg.get("decls", []))
+    targets = args.build_target + list(cfg.get("build_targets", []))
+    if not decls and not all_mods:
+        raise ToolError("nothing to check: give DECL(s), --all-theorems MODULE, or --config")
+    if decls and not module and not all_mods:
+        raise ToolError("DECLs need a module to import: use --module MODULE (or --all-theorems)")
+    check_names(decls, module)
+    for m in all_mods:
+        check_names([], m)
+
+    if not args.no_build:
+        lake_build(project, targets, args.timeout)
+
+    # (declaration, module-to-import) pairs
+    todo = [(d, module) for d in decls]
+    for m in all_mods:
+        names = list_theorems(project, m, args.timeout)
+        if not names:
+            raise ToolError("no theorems found in module %s" % m)
+        todo += [(n, m) for n in names]
+
+    results = []
+    by_mod = {}
+    for d, m in todo:
+        by_mod.setdefault(m, []).append(d)
+    parsed = {}
+    for m, ds in by_mod.items():
+        for d, r in zip(ds, print_axioms(project, m, ds, args.timeout)):
+            parsed[(m, d)] = r
+    for d, m in todo:
+        axs, err = parsed[(m, d)]
+        if err is not None:
+            results.append({"decl": d, "status": "ERROR", "axioms": [], "extra_axioms": [],
+                            "kinds": [], "error": err})
+            continue
+        extra = [a for a in axs if a not in allow]
+        results.append({"decl": d, "status": "TRUSTS" if extra else "CLEAN", "axioms": axs,
+                        "extra_axioms": extra,
+                        "kinds": sorted({classify(a) for a in extra}), "error": None})
+    advisory = None if args.no_advisory else advisory_scan(project)
+    return project, allow, results, advisory
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        project, allow, results, advisory = execute(args)
+    except ToolError as e:
+        if args.json:
+            print(json.dumps({"tool": "sorry-detect", "version": VERSION, "exit_code": 2,
+                              "error": str(e)}, indent=2))
+        else:
+            print("sorry-detect: ERROR: %s" % e, file=sys.stderr)
+        return 2
+    if any(r["status"] == "ERROR" for r in results):
+        code = 2
+    elif any(r["status"] == "TRUSTS" for r in results):
+        code = 1
+    else:
+        code = 0
+    if args.json:
+        print(json.dumps({"tool": "sorry-detect", "version": VERSION, "project": project,
+                          "allowlist": allow, "exit_code": code, "results": results,
+                          "advisory_scan": advisory}, indent=2))
+    else:
+        for r in results:
+            line = "%s  %s" % (r["decl"], r["status"])
+            if r["status"] == "TRUSTS":
+                line += "  extra axioms: %s  [%s]" % (", ".join(r["extra_axioms"]), ", ".join(r["kinds"]))
+            elif r["status"] == "ERROR":
+                line += "  " + r["error"].replace("\n", " | ")
+            print(line)
+        if advisory is not None:
+            print("\nADVISORY source scan (text search, not proof, does not change the verdict): "
+                  "%d line(s) matched" % advisory["total_hits"])
+            for h in advisory["hits"][:50]:
+                print("  %s:%d: %s" % (h["file"], h["line"], h["text"].strip()))
+            if advisory["total_hits"] > 50:
+                print("  ... (use --json for the full list)")
+        print("\nexit %d (%s)" % (code, {0: "all clean", 1: "extra trust found", 2: "error"}[code]))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
