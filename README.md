@@ -13,12 +13,16 @@ A declaration is `TRUSTS` if it depends on anything else, for example:
 - `Lean.ofReduceBool`, `Lean.trustCompiler`, or a `*._native.native_decide.ax_*` axiom (from `native_decide`)
 
 It also runs a source scan (grep for `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `debug.skipKernelTC`). That scan is **advisory only**. It never changes the verdict.
+The scan also covers dependency sources (`.lake/packages/*`, `lake-packages/*`, and path dependencies listed in `lake-manifest.json`); those hits are marked `[dependency]`.
+
+It also replays each checked module, with its imports, through the kernel: `lake env leanchecker --fresh MODULE`. This catches imported `.olean` files that were written with kernel checking off (for example `set_option debug.skipKernelTC true`, Lean 4 issue #17456), which `#print axioms` reports as `CLEAN`. Each module gets `OK`, `REJECTED` (kernel replay failed), or `INCONCLUSIVE` (replay could not run: `leanchecker` missing or failing, missing `.olean`, crash, timeout, or a toolchain whose `leanchecker` only takes `--from-export FILE`, such as Lean v4.38.0-rc2).
 
 ## What it does NOT check
 
 - It cannot tell if the theorem statement is the one you meant. A wrong statement with a real proof is `CLEAN`.
 - It trusts the Lean kernel, the Lean toolchain, and the allowlisted axioms.
 - It runs your project's Lean code (importing a module runs its commands). A hostile project could change what `#print axioms` prints.
+- Kernel replay needs a `leanchecker` that accepts module names (Lean v4.35.0 to v4.37.0 here). On v4.38.0-rc2 replay is `INCONCLUSIVE`, so the exit code is 2, never 0.
 - The advisory scan is a text search. It is not proof either way (comments, strings, and renamed things fool it).
 - `--all-theorems` covers theorems only, not `def`s, and not axioms that no theorem uses.
 
@@ -46,9 +50,9 @@ LucasMplus.A_eig  TRUSTS  extra axioms: sorryAx  [sorry]
 
 | code | meaning |
 |---|---|
-| 0 | every declaration is CLEAN |
-| 1 | at least one declaration TRUSTS extra axioms |
-| 2 | tool or build error (build failed, unknown declaration or module, bad option, timeout). Wins over 1. |
+| 0 | every declaration is CLEAN and kernel replay is OK for every checked module |
+| 1 | at least one declaration TRUSTS extra axioms, or kernel replay REJECTED a checked module |
+| 2 | tool or build error (build failed, unknown declaration or module, bad option, timeout), or kernel replay INCONCLUSIVE. Wins over 1. |
 
 ## GitHub check (draft)
 
