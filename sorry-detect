@@ -6,7 +6,9 @@ an allowlist (sorryAx, user axioms, native_decide axioms, ...).
 Python 3 standard library only. See README.md for what this does NOT check.
 
 Exit codes: 0 = all clean, 1 = some declaration uses extra trust,
-            2 = tool or build error (including an unknown declaration name).
+            or kernel replay (leanchecker --fresh) rejected a checked module,
+            2 = tool or build error (including an unknown declaration name),
+            or kernel replay could not run (inconclusive; never a pass).
 """
 import argparse
 import json
@@ -27,11 +29,15 @@ MARK = "@@SD-BEGIN"
 THM = "@@SD-THM"
 
 # Advisory scan only. Never changes the verdict.
+# The project is scanned except ADVISORY_SKIP_DIRS. Dependency sources
+# (.lake/packages/*, lake-packages/*, path deps from lake-manifest.json) are
+# scanned too, skipping build output and nested copies of the same dirs.
 ADVISORY_RE = re.compile(
     r"\bsorry\b|\badmit\b|\baxiom\b|native_decide|implemented_by|\bextern\b"
     r"|\bunsafe\b|debug\.skipKernelTC"
 )
 ADVISORY_SKIP_DIRS = {".lake", "lake-packages", ".git"}
+DEP_SKIP_DIRS = ADVISORY_SKIP_DIRS | {"build", "node_modules", "__pycache__"}
 
 DECL_RE = re.compile(r"^[^\s\x00-\x1f]+$")
 MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
@@ -151,25 +157,111 @@ def print_axioms(project, module, decls, timeout):
     return [parse_segment(segs.get(i, "")) for i in range(len(decls))]
 
 
+def dependency_dirs(project):
+    """Readable dependency source dirs: lake-manifest.json package dirs
+    (path and git deps) plus subdirectories of packagesDir / lake-packages."""
+    roots = []
+    pkgs_dir = os.path.join(project, ".lake", "packages")
+    try:
+        with open(os.path.join(project, "lake-manifest.json"), encoding="utf-8") as f:
+            man = json.load(f)
+    except (OSError, ValueError):
+        man = {}
+    if isinstance(man, dict):
+        if isinstance(man.get("packagesDir"), str):
+            pkgs_dir = os.path.join(project, man["packagesDir"])
+        for p in man.get("packages") or []:
+            if not isinstance(p, dict):
+                continue
+            if isinstance(p.get("dir"), str):
+                roots.append(os.path.join(project, p["dir"]))
+            elif isinstance(p.get("name"), str):
+                roots.append(os.path.join(pkgs_dir, p["name"]))
+    for base in (pkgs_dir, os.path.join(project, "lake-packages")):
+        try:
+            roots += [os.path.join(base, n) for n in sorted(os.listdir(base))]
+        except OSError:
+            pass
+    out, seen = [], set()
+    proj_real = os.path.realpath(project)
+    for r in roots:
+        real = os.path.realpath(r)
+        if real == proj_real or real in seen or not os.path.isdir(real):
+            continue
+        seen.add(real)
+        out.append(os.path.normpath(r))
+    return out
+
+
 def advisory_scan(project, max_hits=200):
     hits = []
-    for root, dirs, files in os.walk(project):
-        dirs[:] = sorted(d for d in dirs if d not in ADVISORY_SKIP_DIRS)
-        for fn in sorted(files):
-            if not fn.endswith(".lean"):
-                continue
-            p = os.path.join(root, fn)
-            try:
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    for ln, line in enumerate(f, 1):
-                        m = ADVISORY_RE.search(line)
-                        if m:
-                            hits.append({"file": os.path.relpath(p, project), "line": ln,
-                                         "match": m.group(0), "text": line.rstrip()[:200]})
-            except OSError:
-                pass
+    deps = dependency_dirs(project)
+    walks = [(project, ADVISORY_SKIP_DIRS, "project")] + [(d, DEP_SKIP_DIRS, "dependency") for d in deps]
+    seen_files = set()
+    for top, skip, origin in walks:
+        for root, dirs, files in os.walk(top):
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            for fn in sorted(files):
+                if not fn.endswith(".lean"):
+                    continue
+                p = os.path.join(root, fn)
+                real = os.path.realpath(p)
+                if real in seen_files:
+                    continue
+                seen_files.add(real)
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as f:
+                        for ln, line in enumerate(f, 1):
+                            m = ADVISORY_RE.search(line)
+                            if m:
+                                hits.append({"file": os.path.relpath(p, project), "line": ln,
+                                             "match": m.group(0), "text": line.rstrip()[:200],
+                                             "origin": origin})
+                except OSError:
+                    pass
     return {"note": "ADVISORY ONLY: text search, not proof. Never changes the verdict.",
+            "dependency_dirs_scanned": [os.path.relpath(d, project) for d in deps],
             "total_hits": len(hits), "hits": hits[:max_hits]}
+
+
+# Kernel replay: catches imported .olean files written with kernel checking off
+# (e.g. debug.skipKernelTC, Lean 4 issue #17456), which #print axioms cannot see.
+REPLAY_USAGE_RE = re.compile(r"^.*usage:\s*leanchecker\b", re.M)
+REPLAY_REJECT_RE = re.compile(r"while replaying declaration|\(kernel\)")
+REPLAY_NO_OLEAN_RE = re.compile(r"Could not find any oleans|object file .* does not exist")
+
+
+def kernel_replay(project, modules, timeout):
+    """Run leanchecker --fresh on each module (deduplicated), via lake env.
+    Status per module: OK, REJECTED (kernel replay failed), or
+    INCONCLUSIVE (replay could not run: usage error such as Lean v4.38+,
+    missing leanchecker, missing .olean, crash, timeout)."""
+    out = []
+    for m in dict.fromkeys(modules):
+        cmd = ["lake", "env", "leanchecker", "--fresh", m]
+        try:
+            rc, text = run(cmd, project, timeout)
+        except ToolError as e:
+            out.append({"module": m, "status": "INCONCLUSIVE", "exit_code": None, "detail": str(e)})
+            continue
+        text = text.strip()
+        first = " | ".join(text.splitlines()[:4])[:400]
+        if REPLAY_USAGE_RE.search(text):
+            st, detail = "INCONCLUSIVE", ("this toolchain's leanchecker does not accept module names "
+                                          "(Lean v4.38+ uses --from-export FILE); replay not run: " + first)
+        elif rc == 0:
+            st, detail = "OK", ""
+        elif REPLAY_NO_OLEAN_RE.search(text):
+            st, detail = "INCONCLUSIVE", "missing .olean (build the module first): " + first
+        elif rc < 0:
+            st, detail = "INCONCLUSIVE", "leanchecker killed by signal %d: %s" % (-rc, first)
+        elif REPLAY_REJECT_RE.search(text):
+            st, detail = "REJECTED", first
+        else:
+            st, detail = "INCONCLUSIVE", ("leanchecker exited %d without a kernel replay verdict "
+                                          "(missing leanchecker?): %s" % (rc, first))
+        out.append({"module": m, "status": st, "exit_code": rc, "detail": detail})
+    return out
 
 
 def load_config(path):
@@ -261,13 +353,15 @@ def execute(args):
                         "extra_axioms": extra,
                         "kinds": sorted({classify(a) for a in extra}), "error": None})
     advisory = None if args.no_advisory else advisory_scan(project)
-    return project, allow, results, advisory
+    mods = [m for _, m in todo if m] + list(all_mods)
+    replay = kernel_replay(project, mods, args.timeout)
+    return project, allow, results, advisory, replay
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        project, allow, results, advisory = execute(args)
+        project, allow, results, advisory, replay = execute(args)
     except ToolError as e:
         if args.json:
             print(json.dumps({"tool": "sorry-detect", "version": VERSION, "exit_code": 2,
@@ -275,16 +369,16 @@ def main(argv=None):
         else:
             print("sorry-detect: ERROR: %s" % e, file=sys.stderr)
         return 2
-    if any(r["status"] == "ERROR" for r in results):
+    if any(r["status"] == "ERROR" for r in results) or any(r["status"] == "INCONCLUSIVE" for r in replay):
         code = 2
-    elif any(r["status"] == "TRUSTS" for r in results):
+    elif any(r["status"] == "TRUSTS" for r in results) or any(r["status"] == "REJECTED" for r in replay):
         code = 1
     else:
         code = 0
     if args.json:
         print(json.dumps({"tool": "sorry-detect", "version": VERSION, "project": project,
                           "allowlist": allow, "exit_code": code, "results": results,
-                          "advisory_scan": advisory}, indent=2))
+                          "kernel_replay": replay, "advisory_scan": advisory}, indent=2))
     else:
         for r in results:
             line = "%s  %s" % (r["decl"], r["status"])
@@ -293,14 +387,27 @@ def main(argv=None):
             elif r["status"] == "ERROR":
                 line += "  " + r["error"].replace("\n", " | ")
             print(line)
+        if replay:
+            print("\nKernel replay (lake env leanchecker --fresh MODULE, includes imported modules):")
+            for r in replay:
+                line = "  %s  %s" % (r["module"], r["status"])
+                if r["status"] == "REJECTED":
+                    line += "  kernel replay rejected this module or an import: " + r["detail"]
+                elif r["status"] == "INCONCLUSIVE":
+                    line += "  replay could not run (not a pass): " + r["detail"]
+                print(line)
+        else:
+            print("\nKernel replay: not run (no module given to import)")
         if advisory is not None:
             print("\nADVISORY source scan (text search, not proof, does not change the verdict): "
                   "%d line(s) matched" % advisory["total_hits"])
             for h in advisory["hits"][:50]:
-                print("  %s:%d: %s" % (h["file"], h["line"], h["text"].strip()))
+                print("  %s:%d: %s%s" % (h["file"], h["line"], h["text"].strip(),
+                                         "  [dependency]" if h.get("origin") == "dependency" else ""))
             if advisory["total_hits"] > 50:
                 print("  ... (use --json for the full list)")
-        print("\nexit %d (%s)" % (code, {0: "all clean", 1: "extra trust found", 2: "error"}[code]))
+        print("\nexit %d (%s)" % (code, {0: "all clean", 1: "extra trust found or kernel replay rejected",
+                                         2: "error or kernel replay inconclusive"}[code]))
     return code
 
 
