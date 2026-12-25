@@ -66,7 +66,28 @@ def check_names(decls, module):
         raise ToolError("refusing odd module name: %r" % module)
 
 
+def lake_git_refusal(project):
+    """Refusal text when Lake would pass an unsafe git/url/rev/inputRev value
+    from lakefile.toml or lake-manifest.json to git (leanprover/lean4#17482
+    stopgap), else None. See lake_git_precheck.py."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import lake_git_precheck
+    except ImportError as e:
+        # Fail closed: without the check (for example no tomllib, Python < 3.11)
+        # Lake must not run.
+        return "lake git argument pre-check could not run (%s); Lake was not run" % e
+    return lake_git_precheck.refusal(project)
+
+
 def run(cmd, cwd, timeout):
+    if os.path.basename(str(cmd[0])) == "lake":
+        # Every Lake command goes through here: check before Lake can run.
+        refusal = lake_git_refusal(cwd)
+        if refusal is not None:
+            raise ToolError(refusal)
     try:
         p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, universal_newlines=True,
@@ -242,6 +263,8 @@ def kernel_replay(project, modules, timeout):
         try:
             rc, text = run(cmd, project, timeout)
         except ToolError as e:
+            if "pre-check" in str(e):
+                raise  # a Lake git argument refusal is a tool error, not an inconclusive replay
             out.append({"module": m, "status": "INCONCLUSIVE", "exit_code": None, "detail": str(e)})
             continue
         text = text.strip()
@@ -304,6 +327,11 @@ def execute(args):
     project = os.path.abspath(project)
     if not os.path.isdir(project):
         raise ToolError("project directory not found: %s" % project)
+    # Before any Lake command (also with --no-build, which still runs Lake
+    # through lake env): refuse git arguments Lake would pass to git as options.
+    refusal = lake_git_refusal(project)
+    if refusal is not None:
+        raise ToolError(refusal)
     if shutil.which("lake") is None:
         raise ToolError("`lake` not found on PATH (install elan, or add ~/.elan/bin)")
     allow = DEFAULT_ALLOW + list(cfg.get("allow", [])) + list(args.allow)
