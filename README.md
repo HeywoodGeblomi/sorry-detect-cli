@@ -1,6 +1,6 @@
-# sorry-detect (draft v0.1.0-draft)
+# sorry-detect-cli v0.1.0
 
-Local draft. Not pushed anywhere. Not run on GitHub yet.
+CLI and composite GitHub Action for checking Lean 4 declarations.
 
 ## What it checks
 
@@ -26,6 +26,16 @@ It also replays each checked module, with its imports, through the kernel: `lake
 - The advisory scan is a text search. It is not proof either way (comments, strings, and renamed things fool it).
 - `--all-theorems` covers theorems only, not `def`s, and not axioms that no theorem uses.
 
+## Relationship to sorry-detect v0.1.2
+
+This is a standalone CLI. It does not download or run [sorry-detect](https://github.com/HeywoodGeblomi/sorry-detect/releases/tag/v0.1.2).
+It was compared with sorry-detect v0.1.2 at commit [`80a287772f996eef961200c33584f560fc0dbf55`](https://github.com/HeywoodGeblomi/sorry-detect/tree/80a287772f996eef961200c33584f560fc0dbf55):
+the default axiom allowlist is the same, and `lake_git_precheck.py` and all six test fixtures are identical to the upstream copies.
+
+Upstream's [SLSA-attested run](https://github.com/HeywoodGeblomi/sorry-detect/actions/runs/52262926622) passed C1–C5 on 9,112 modules using Lean v4.36.0-rc2.
+That result belongs to the upstream checker. This CLI builds the project (C1), checks selected declarations' axioms (C4), and runs its own fresh kernel replay (C5); its source scan is advisory only.
+It does not run upstream's C2 warnings-as-errors check or C3 token check as verdicts, and it does not run C6, C7, or the seven-checker quorum.
+
 ## Usage
 
 ```
@@ -34,10 +44,12 @@ sorry-detect [--project DIR] [--allow AXIOM] [--json] --all-theorems MODULE
 sorry-detect --config sorry-detect.toml
 ```
 
-- Needs Python 3 (stdlib only; `--config` needs 3.11+) and `lake` on PATH (`~/.elan/bin`).
+- Needs Python 3.11+ (stdlib only, required by the Lake git argument pre-check) and `lake` on PATH (`~/.elan/bin`).
+- Keep `sorry-detect` and `lake_git_precheck.py` together in the same directory. `python3 sorry-detect --version` prints the version.
 - It runs `lake build` first (skip with `--no-build`), then `lake env lean` on a temp file.
 - `--allow` can be repeated. It adds to the default allowlist. `sorryAx` and the native_decide axioms can never be allowed.
 - `--no-advisory` skips the source scan. `--json` gives machine-readable output.
+- Unknown TOML config keys and values of the wrong type are rejected with exit 2.
 - A `DECL` needs `--module` so the temp file knows what to import. `--all-theorems` lists the non-internal theorems declared in that module.
 
 Output per declaration: name, `CLEAN` or `TRUSTS`, and the extra axioms. Example:
@@ -54,16 +66,38 @@ LucasMplus.A_eig  TRUSTS  extra axioms: sorryAx  [sorry]
 | 1 | at least one declaration TRUSTS extra axioms, or kernel replay REJECTED a checked module |
 | 2 | tool or build error (build failed, unknown declaration or module, bad option, timeout), or kernel replay INCONCLUSIVE. Wins over 1. |
 
-## GitHub check (draft)
+## GitHub Action
 
-- `.github/workflows/sorry-detect.yml`: installs elan, builds, runs the CLI from `sorry-detect.toml`, fails on exit 1 or 2, and uploads a JSON report. It also has a self-test job. It uses `actions/checkout@v4` and `upload-artifact@v4` by tag; pin to SHAs before real use.
-- `action.yml`: a small composite action doing the same run step.
-- Both are YAML-parsed only. They have not run on GitHub.
+In the Lean repository you want to check, create `sorry-detect.toml` (see the example in this repository) and add these steps to a workflow:
+
+```yaml
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  - uses: HeywoodGeblomi/sorry-detect-cli@v0.1.0
+    with:
+      config: sorry-detect.toml
+      working-directory: "."
+```
+
+The composite action installs elan if `lake` is missing, then runs the CLI. It fails on exit 1 or 2.
+Both inputs are optional and default to the values shown. For an immutable reference, pin the action to the full commit SHA of the release.
+
+This repository's `.github/workflows/sorry-detect.yml` runs the CLI, uploads a JSON report, exercises the composite action, and runs the self-tests.
+Its third-party actions are pinned to full commit SHAs.
 
 ## Test result
 
-Run: `python3 tests/run_tests.py` (uses scratch copies in `testdata/`, copied from Purp's `blind/` a,h,l,m,p,v; Lean 4.35.0).
-Result: passes these 6 test cases, plus the 10 behaviour checks below. No claim beyond that.
+Run from the repository root:
+
+```bash
+sha256sum --check SHA256SUMS
+python3 tests/test_release.py
+python3 tests/test_lake_git_precheck.py
+python3 tests/run_tests.py
+```
+
+`tests/run_tests.py` uses scratch copies in `testdata/`, copied from Purp's `blind/` a,h,l,m,p,v (Lean 4.35.0).
+It checks these 6 test cases, plus the 10 behaviour checks below. The other two test files need only Python.
 
 | case | expected | actual |
 |---|---|---|
@@ -85,4 +119,4 @@ Result: passes these 6 test cases, plus the 10 behaviour checks below. No claim 
 
 ## Files
 
-`sorry-detect` (CLI), `sorry-detect.toml` (example config), `action.yml`, `.github/workflows/sorry-detect.yml`, `tests/run_tests.py`, `testdata/{a,h,l,m,p,v}` (scratch copies), `SHA256SUMS`, `CHANGELOG.md`.
+`sorry-detect` (CLI), `lake_git_precheck.py` (Lake git argument pre-check), `sorry-detect.toml` (example config), `action.yml`, `.github/workflows/sorry-detect.yml`, `tests/`, `testdata/{a,h,l,m,p,v}` (scratch copies), `SHA256SUMS`, `CHANGELOG.md`.

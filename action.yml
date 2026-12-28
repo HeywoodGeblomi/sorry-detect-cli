@@ -1,10 +1,10 @@
-# DRAFT composite action. Not pushed, untested on GitHub.
-# Usage (in a Lean repo that has sorry-detect checked out or vendored at ${{ github.action_path }}):
-#   - uses: actions/checkout@v4
-#   - uses: <owner>/sorry-detect-cli@<sha>
+# sorry-detect-cli v0.1.0 composite action.
+# Usage (in the Lean repository to check):
+#   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#   - uses: HeywoodGeblomi/sorry-detect-cli@v0.1.0
 #     with: { config: sorry-detect.toml }
 name: sorry-detect
-description: Run `#print axioms` on Lean declarations and fail if any use axioms outside an allowlist.
+description: Check Lean declaration axioms against an allowlist and replay checked modules through the kernel.
 inputs:
   config:
     description: Path to a sorry-detect TOML config (project, module, decls, allow).
