@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sorry-detect v0.1.0-draft
+"""sorry-detect v0.1.0
 
 Runs `#print axioms` on Lean 4 declarations and flags any axiom that is not on
 an allowlist (sorryAx, user axioms, native_decide axioms, ...).
@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.1.0-draft"
+VERSION = "0.1.0"
 DEFAULT_ALLOW = ["propext", "Classical.choice", "Quot.sound"]
 
 # Axiom names that can never be allowlisted.
@@ -139,7 +139,7 @@ def list_theorems(project, module, timeout):
     for line in out.splitlines():
         if line.startswith(THM + " "):
             names.append(line[len(THM) + 1:].strip())
-    if re.search(r":\d+:\d+: error", out) or (rc != 0 and not names):
+    if rc != 0 or re.search(r":\d+:\d+: error", out):
         raise ToolError("could not list theorems of %s:\n%s" % (module, out.strip()))
     return names
 
@@ -172,10 +172,16 @@ def print_axioms(project, module, decls, timeout):
     head = parts[0]
     if re.search(r":\d+:\d+: error", head) or len(parts) < 1 + 2 * len(decls):
         raise ToolError("Lean failed before checking declarations:\n%s" % out.strip())
-    segs = {}
-    for j in range(1, len(parts) - 1, 2):
-        segs[int(parts[j])] = parts[j + 1]
-    return [parse_segment(segs.get(i, "")) for i in range(len(decls))]
+    indices = [int(parts[j]) for j in range(1, len(parts) - 1, 2)]
+    if indices != list(range(len(decls))):
+        raise ToolError("unexpected or duplicate declaration markers in Lean output:\n%s" % out.strip())
+    segs = {int(parts[j]): parts[j + 1] for j in range(1, len(parts) - 1, 2)}
+    results = [parse_segment(segs[i]) for i in range(len(decls))]
+    # Keep per-declaration errors (such as an unknown declaration), but never
+    # accept a failed Lean process when every printed result looks clean.
+    if rc != 0 and not any(err is not None for _, err in results):
+        raise ToolError("Lean exited %d while checking declarations:\n%s" % (rc, out.strip()))
+    return results
 
 
 def dependency_dirs(project):
@@ -299,6 +305,22 @@ def load_config(path):
         raise ToolError("cannot read config %s: %s" % (path, e))
 
 
+def validate_config(cfg):
+    """Reject misspelled keys and wrong types instead of silently skipping checks."""
+    strings = {"project", "module"}
+    lists = {"decls", "all_theorems", "allow", "build_targets"}
+    unknown = sorted(set(cfg) - strings - lists)
+    if unknown:
+        raise ToolError("unknown config key(s): %s" % ", ".join(unknown))
+    for key, value in cfg.items():
+        if key in strings and (not isinstance(value, str) or not value):
+            raise ToolError("config %s must be a non-empty string" % key)
+        if key in lists and (not isinstance(value, list) or
+                             any(not isinstance(v, str) or not v for v in value)):
+            raise ToolError("config %s must be a list of non-empty strings" % key)
+    return cfg
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(
         prog="sorry-detect",
@@ -322,7 +344,7 @@ def parse_args(argv):
 
 
 def execute(args):
-    cfg = load_config(args.config) if args.config else {}
+    cfg = validate_config(load_config(args.config)) if args.config else {}
     project = args.project or cfg.get("project") or "."
     project = os.path.abspath(project)
     if not os.path.isdir(project):
