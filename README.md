@@ -15,14 +15,19 @@ A declaration is `TRUSTS` if it depends on anything else, for example:
 It also runs a source scan (grep for `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `extern`, `unsafe`, `debug.skipKernelTC`). That scan is **advisory only**. It never changes the verdict.
 The scan also covers dependency sources (`.lake/packages/*`, `lake-packages/*`, and path dependencies listed in `lake-manifest.json`); those hits are marked `[dependency]`.
 
-It also replays each checked module, with its imports, through the kernel: `lake env leanchecker --fresh MODULE`. This catches imported `.olean` files that were written with kernel checking off (for example `set_option debug.skipKernelTC true`, Lean 4 issue #17456), which `#print axioms` reports as `CLEAN`. Each module gets `OK`, `REJECTED` (kernel replay failed), or `INCONCLUSIVE` (replay could not run: `leanchecker` missing or failing, missing `.olean`, crash, timeout, or a toolchain whose `leanchecker` only takes `--from-export FILE`, such as Lean v4.38.0-rc2).
+It also replays each checked module, with its imports, through the kernel: `lake env leanchecker --fresh MODULE`. This catches imported `.olean` files that were written with kernel checking off (for example `set_option debug.skipKernelTC true`, Lean 4 issue #17456), which `#print axioms` reports as `CLEAN`. Each module gets `OK`, `REJECTED` (kernel replay failed), or `INCONCLUSIVE` (replay could not run: `leanchecker` missing or failing, missing `.olean`, crash, or timeout).
+
+`--from-export FILE` checks an untrusted Lean ndjson export. Axioms are read from the export, and the file is replayed with `leanchecker --from-export FILE`. That path does not import `.olean` files and does not run the project's Lean commands, so a hostile project cannot spoof `#print axioms`. `--export-first` builds the project, writes an ndjson export of the checked declarations, then replays that file. If `leanchecker --fresh` is unavailable (Lean v4.38.0-rc2 only accepts `--from-export FILE`), the CLI falls back to that export pipeline. `--paranoid` and `--nanoda` also run `leanchecker-paranoid --from-export` and `nanoda_bin` on the export when those binaries are requested. A missing extra checker is `INCONCLUSIVE`, never a pass.
+
+See `docs/sutherland-gln-gap-audit.md` for how this maps onto Andrew Sutherland's eight checks on `constantterm/gln`.
 
 ## What it does NOT check
 
 - It cannot tell if the theorem statement is the one you meant. A wrong statement with a real proof is `CLEAN`.
 - It trusts the Lean kernel, the Lean toolchain, and the allowlisted axioms.
-- It runs your project's Lean code (importing a module runs its commands). A hostile project could change what `#print axioms` prints.
-- Kernel replay needs a `leanchecker` that accepts module names (Lean v4.35.0 to v4.37.0 here). On v4.38.0-rc2 replay is `INCONCLUSIVE`, so the exit code is 2, never 0.
+- The default project path runs your project's Lean code (importing a module runs its commands). A hostile project could change what `#print axioms` prints. `--from-export` does not take that path.
+- Kernel replay on the default path uses `leanchecker --fresh MODULE` on Lean v4.35.0 to v4.37.0. On a toolchain that only accepts `--from-export`, the CLI exports first and then replays the file.
+- `--from-export` checks the export you give it. It does not compare a challenge statement with a solution statement.
 - The advisory scan is a text search. It is not proof either way (comments, strings, and renamed things fool it).
 - `--all-theorems` covers theorems only, not `def`s, and not axioms that no theorem uses.
 
@@ -41,12 +46,14 @@ It does not run upstream's C2 warnings-as-errors check or C3 token check as verd
 ```
 sorry-detect [--project DIR] --module MODULE [--allow AXIOM] [--json] DECL [DECL ...]
 sorry-detect [--project DIR] [--allow AXIOM] [--json] --all-theorems MODULE
+sorry-detect --from-export FILE [--paranoid] [--nanoda] [--json] [DECL ...]
 sorry-detect --config sorry-detect.toml
 ```
 
 - Needs Python 3.11+ (stdlib only, required by the Lake git argument pre-check) and `lake` on PATH (`~/.elan/bin`).
-- Keep `sorry-detect` and `lake_git_precheck.py` together in the same directory. `python3 sorry-detect --version` prints the version.
-- It runs `lake build` first (skip with `--no-build`), then `lake env lean` on a temp file.
+- Keep `sorry-detect`, `lake_git_precheck.py`, and `export_replay.py` together in the same directory. `python3 sorry-detect --version` prints the version.
+- The default path runs `lake build` first (skip with `--no-build`), then `lake env lean` on a temp file. `--from-export` does not run Lake or Lean.
+- `--export-first` writes an ndjson export after the build and replays it with `leanchecker --from-export`. `--paranoid` and `--nanoda` add those checkers on the export.
 - `--allow` can be repeated. It adds to the default allowlist. `sorryAx` and the native_decide axioms can never be allowed.
 - `--no-advisory` skips the source scan. `--json` gives machine-readable output.
 - Unknown TOML config keys and values of the wrong type are rejected with exit 2.
@@ -62,8 +69,8 @@ LucasMplus.A_eig  TRUSTS  extra axioms: sorryAx  [sorry]
 
 | code | meaning |
 |---|---|
-| 0 | every declaration is CLEAN and kernel replay is OK for every checked module |
-| 1 | at least one declaration TRUSTS extra axioms, or kernel replay REJECTED a checked module |
+| 0 | every declaration is CLEAN and kernel replay is OK for every checked module or export |
+| 1 | at least one declaration TRUSTS extra axioms, or kernel replay REJECTED a checked module or export |
 | 2 | tool or build error (build failed, unknown declaration or module, bad option, timeout), or kernel replay INCONCLUSIVE. Wins over 1. |
 
 ## GitHub Action
@@ -94,6 +101,7 @@ sha256sum --check SHA256SUMS
 python3 tests/test_release.py
 python3 tests/test_lake_git_precheck.py
 python3 tests/run_tests.py
+python3 tests/test_export_replay.py
 ```
 
 `tests/run_tests.py` uses scratch copies in `testdata/`, copied from Purp's `blind/` a,h,l,m,p,v (Lean 4.35.0).
@@ -119,4 +127,4 @@ It checks these 6 test cases, plus the 10 behaviour checks below. The other two 
 
 ## Files
 
-`sorry-detect` (CLI), `lake_git_precheck.py` (Lake git argument pre-check), `sorry-detect.toml` (example config), `action.yml`, `.github/workflows/sorry-detect.yml`, `tests/`, `testdata/{a,h,l,m,p,v}` (scratch copies), `SHA256SUMS`, `CHANGELOG.md`.
+`sorry-detect` (CLI), `lake_git_precheck.py` (Lake git argument pre-check), `export_replay.py` (ndjson export parse and extra-kernel helpers), `sorry-detect.toml` (example config), `action.yml`, `.github/workflows/sorry-detect.yml`, `docs/sutherland-gln-gap-audit.md`, `tests/`, `testdata/{a,h,l,m,p,v}` (scratch copies), `SHA256SUMS`, `CHANGELOG.md`.

@@ -40,11 +40,19 @@ class ReleaseTests(unittest.TestCase):
             return self.lean
         if cmd[1:3] == ["env", "leanchecker"]:
             return self.replay
+        if cmd[1:3] == ["env", "leanchecker-paranoid"] or (len(cmd) >= 3 and cmd[2] == "nanoda_bin"):
+            return self.replay
         return 0, ""
+
+    def fake_run_split(self, cmd, cwd, timeout, stdout_path=None):
+        self.calls.append(cmd)
+        if stdout_path:
+            Path(stdout_path).write_text("", encoding="utf-8")
+        return 1, "", "exporter stub"
 
     def run_cli(self, *args):
         out = io.StringIO()
-        with mock.patch.dict(G, {"run": self.fake_run}), \
+        with mock.patch.dict(G, {"run": self.fake_run, "run_split": self.fake_run_split}), \
                 mock.patch.object(G["shutil"], "which", return_value="/bin/lake"), \
                 contextlib.redirect_stdout(out):
             rc = SD["main"](["--json", "--no-build", "--no-advisory", *args])
@@ -74,7 +82,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(readme.splitlines()[0], "# sorry-detect-cli v0.1.0")
         self.assertIn("80a287772f996eef961200c33584f560fc0dbf55", readme)
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertEqual(changelog.splitlines()[2], "## v0.1.0 (2026-12-28)")
+        self.assertIn("## v0.1.0 (2026-12-28)", changelog)
+        self.assertIn("## Unreleased (v0.2 direction)", changelog)
 
     def test_default_and_forbidden_axioms(self):
         self.assertEqual(SD["DEFAULT_ALLOW"], ["propext", "Classical.choice", "Quot.sound"])
@@ -133,7 +142,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_invalid_config_fails_before_lake(self):
         cases = ['all_theorem = ["Other"]', 'allow = "sorryAx"', 'allow = [1]',
-                 'all_theorems = "Demo"', 'build_targets = [""]']
+                 'all_theorems = "Demo"', 'build_targets = [""]',
+                 'from_export = 3', 'paranoid = "yes"', 'nanoda = 1', 'export_first = "true"']
         for extra in cases:
             with self.subTest(extra=extra):
                 self.calls.clear()
@@ -164,7 +174,8 @@ class ReleaseTests(unittest.TestCase):
         for ref in uses:
             if ref != "./":
                 self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-        for script in ("tests/test_release.py", "tests/run_tests.py", "tests/test_lake_git_precheck.py"):
+        for script in ("tests/test_release.py", "tests/run_tests.py",
+                       "tests/test_lake_git_precheck.py", "tests/test_export_replay.py"):
             self.assertIn("python3 " + script, workflow)
 
     def test_composite_action_propagates_cli_exit_codes(self):

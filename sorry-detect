@@ -5,8 +5,13 @@ Runs `#print axioms` on Lean 4 declarations and flags any axiom that is not on
 an allowlist (sorryAx, user axioms, native_decide axioms, ...).
 Python 3 standard library only. See README.md for what this does NOT check.
 
+`--from-export FILE` checks an untrusted Lean ndjson export: axioms are read
+from the export, and the file is replayed with `leanchecker --from-export`
+(and, when requested, `leanchecker-paranoid` and `nanoda_bin`). That path does
+not import `.olean` files or run the project's Lean commands.
+
 Exit codes: 0 = all clean, 1 = some declaration uses extra trust,
-            or kernel replay (leanchecker --fresh) rejected a checked module,
+            or kernel replay rejected a checked module or export,
             2 = tool or build error (including an unknown declaration name),
             or kernel replay could not run (inconclusive; never a pass).
 """
@@ -82,6 +87,17 @@ def lake_git_refusal(project):
     return lake_git_precheck.refusal(project)
 
 
+def _import_export_replay():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import export_replay
+    except ImportError as e:
+        raise ToolError("export replay helper could not run (%s)" % e)
+    return export_replay
+
+
 def run(cmd, cwd, timeout):
     if os.path.basename(str(cmd[0])) == "lake":
         # Every Lake command goes through here: check before Lake can run.
@@ -97,6 +113,32 @@ def run(cmd, cwd, timeout):
     except subprocess.TimeoutExpired:
         raise ToolError("timeout after %ss: %s" % (timeout, " ".join(cmd)))
     return p.returncode, p.stdout
+
+
+def run_split(cmd, cwd, timeout, stdout_path=None):
+    """Like run(), but keep stdout and stderr apart. Used when exporting ndjson."""
+    if os.path.basename(str(cmd[0])) == "lake":
+        refusal = lake_git_refusal(cwd)
+        if refusal is not None:
+            raise ToolError(refusal)
+    stdout_fh = None
+    try:
+        if stdout_path is not None:
+            stdout_fh = open(stdout_path, "w", encoding="utf-8")
+            stdout_dest = stdout_fh
+        else:
+            stdout_dest = subprocess.PIPE
+        p = subprocess.run(cmd, cwd=cwd, stdout=stdout_dest, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
+    except FileNotFoundError:
+        raise ToolError("command not found: %s (is elan/lake on PATH?)" % cmd[0])
+    except subprocess.TimeoutExpired:
+        raise ToolError("timeout after %ss: %s" % (timeout, " ".join(cmd)))
+    finally:
+        if stdout_fh is not None:
+            stdout_fh.close()
+    stdout = "" if stdout_path is not None else (p.stdout or "")
+    return p.returncode, stdout, p.stderr or ""
 
 
 def lake_build(project, targets, timeout):
@@ -289,8 +331,165 @@ def kernel_replay(project, modules, timeout):
         else:
             st, detail = "INCONCLUSIVE", ("leanchecker exited %d without a kernel replay verdict "
                                           "(missing leanchecker?): %s" % (rc, first))
-        out.append({"module": m, "status": st, "exit_code": rc, "detail": detail})
+        out.append({"module": m, "checker": "leanchecker", "mode": "fresh",
+                    "status": st, "exit_code": rc, "detail": detail})
     return out
+
+
+def _replay_entry(checker, target, status, rc, detail, mode, export_path=None):
+    entry = {"module": target, "checker": checker, "mode": mode,
+             "status": status, "exit_code": rc, "detail": detail}
+    if export_path is not None:
+        entry["export"] = export_path
+    return entry
+
+
+def _run_checker(cmd, cwd, timeout):
+    try:
+        return run(cmd, cwd, timeout)
+    except ToolError as e:
+        if "pre-check" in str(e):
+            raise
+        return None, str(e)
+
+
+def export_module(project, module, decls, dest, timeout):
+    """Write a Lean ndjson export of MODULE (optionally restricted to DECLs)."""
+    exporters = (["leanexport"], ["lean4export"])
+    last_err = None
+    for exe in exporters:
+        cmd = ["lake", "env"] + exe + [module]
+        if decls:
+            cmd += ["--"] + list(decls)
+        try:
+            rc, _out, err = run_split(cmd, project, timeout, stdout_path=dest)
+        except ToolError as e:
+            if "pre-check" in str(e):
+                raise
+            last_err = str(e)
+            continue
+        if rc == 0 and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            helper = _import_export_replay()
+            if helper.looks_like_export(dest):
+                return
+            last_err = "%s wrote a file that is not a Lean ndjson export" % exe[0]
+            continue
+        last_err = "%s exited %d: %s" % (exe[0], rc, (err or "").strip()[:400])
+    raise ToolError("could not export module %s: %s" % (module, last_err or "no exporter found"))
+
+
+def replay_export_file(export_path, timeout, project=None, use_lake_env=False,
+                       paranoid=False, nanoda=False):
+    """Replay one ndjson export. Does not import .olean files."""
+    helper = _import_export_replay()
+    export_path = os.path.abspath(export_path)
+    if not os.path.isfile(export_path):
+        raise ToolError("export file not found: %s" % export_path)
+    cwd = project if project and os.path.isdir(project) else os.getcwd()
+    results = []
+
+    def checker_cmd(binary):
+        if use_lake_env:
+            return ["lake", "env", binary, "--from-export", export_path]
+        found = helper.find_toolchain_bin(binary, project)
+        if not found:
+            return None
+        return [found, "--from-export", export_path]
+
+    cmd = checker_cmd("leanchecker")
+    if cmd is None:
+        results.append(_replay_entry("leanchecker", export_path, "INCONCLUSIVE", None,
+                                     "leanchecker not found (needed for --from-export)",
+                                     "from-export", export_path))
+    else:
+        rc, text = _run_checker(cmd, cwd, timeout)
+        missing = rc is None and text and "not found" in text
+        st, detail = helper.classify_leanchecker(rc, text, missing_bin=bool(missing))
+        if rc is None and not missing:
+            st, detail = "INCONCLUSIVE", text
+        results.append(_replay_entry("leanchecker", export_path, st, rc, detail,
+                                     "from-export", export_path))
+
+    if paranoid:
+        cmd = checker_cmd("leanchecker-paranoid")
+        if cmd is None:
+            results.append(_replay_entry("leanchecker-paranoid", export_path, "INCONCLUSIVE",
+                                         None, "leanchecker-paranoid not found",
+                                         "from-export", export_path))
+        else:
+            rc, text = _run_checker(cmd, cwd, timeout)
+            missing = rc is None and text and "not found" in text
+            st, detail = helper.classify_leanchecker(rc, text, missing_bin=bool(missing))
+            if rc is None and not missing:
+                st, detail = "INCONCLUSIVE", text
+            results.append(_replay_entry("leanchecker-paranoid", export_path, st, rc, detail,
+                                         "from-export", export_path))
+
+    if nanoda:
+        if use_lake_env:
+            nanoda_bin = "nanoda_bin"
+            found = True
+        else:
+            nanoda_bin = helper.find_toolchain_bin("nanoda_bin", project)
+            found = nanoda_bin is not None
+        if not found:
+            results.append(_replay_entry("nanoda_bin", export_path, "INCONCLUSIVE", None,
+                                         "nanoda_bin not found", "from-export", export_path))
+        else:
+            fd, cfg_path = tempfile.mkstemp(suffix=".json", prefix="sorry_detect_nanoda_")
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    json.dump(helper.nanoda_config(export_path), fh)
+                cmd = (["lake", "env", "nanoda_bin", cfg_path] if use_lake_env
+                       else [nanoda_bin, cfg_path])
+                rc, text = _run_checker(cmd, cwd, timeout)
+                missing = rc is None and text and "not found" in text
+                st, detail = helper.classify_nanoda(rc, text, missing_bin=bool(missing))
+                if rc is None and not missing:
+                    st, detail = "INCONCLUSIVE", text
+                results.append(_replay_entry("nanoda_bin", export_path, st, rc, detail,
+                                             "from-export", export_path))
+            finally:
+                try:
+                    os.unlink(cfg_path)
+                except OSError:
+                    pass
+    return results
+
+
+def kernel_replay_export_first(project, modules, decls_by_mod, timeout, paranoid, nanoda):
+    """Export each module, then replay the ndjson. Used for --export-first and v4.38+."""
+    out = []
+    tmpdir = tempfile.mkdtemp(prefix="sorry_detect_export_")
+    try:
+        for m in dict.fromkeys(modules):
+            dest = os.path.join(tmpdir, m.replace(".", "_") + ".ndjson")
+            try:
+                export_module(project, m, decls_by_mod.get(m) or [], dest, timeout)
+            except ToolError as e:
+                if "pre-check" in str(e):
+                    raise
+                out.append(_replay_entry("leanchecker", m, "INCONCLUSIVE", None, str(e),
+                                         "from-export"))
+                if paranoid:
+                    out.append(_replay_entry("leanchecker-paranoid", m, "INCONCLUSIVE", None,
+                                             str(e), "from-export"))
+                if nanoda:
+                    out.append(_replay_entry("nanoda_bin", m, "INCONCLUSIVE", None, str(e),
+                                             "from-export"))
+                continue
+            replayed = replay_export_file(dest, timeout, project=project, use_lake_env=True,
+                                          paranoid=paranoid, nanoda=nanoda)
+            for entry in replayed:
+                entry["module"] = m
+                entry["export"] = dest
+            out.extend(replayed)
+        # Keep temp exports until process exit so a later debugger can inspect them.
+        # The directory is under the system temp dir.
+        return out
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
 
 
 def load_config(path):
@@ -307,9 +506,10 @@ def load_config(path):
 
 def validate_config(cfg):
     """Reject misspelled keys and wrong types instead of silently skipping checks."""
-    strings = {"project", "module"}
+    strings = {"project", "module", "from_export"}
     lists = {"decls", "all_theorems", "allow", "build_targets"}
-    unknown = sorted(set(cfg) - strings - lists)
+    bools = {"export_first", "paranoid", "nanoda"}
+    unknown = sorted(set(cfg) - strings - lists - bools)
     if unknown:
         raise ToolError("unknown config key(s): %s" % ", ".join(unknown))
     for key, value in cfg.items():
@@ -318,6 +518,8 @@ def validate_config(cfg):
         if key in lists and (not isinstance(value, list) or
                              any(not isinstance(v, str) or not v for v in value)):
             raise ToolError("config %s must be a list of non-empty strings" % key)
+        if key in bools and not isinstance(value, bool):
+            raise ToolError("config %s must be a boolean" % key)
     return cfg
 
 
@@ -339,12 +541,86 @@ def parse_args(argv):
     ap.add_argument("--build-target", action="append", default=[], help="lake target (repeatable)")
     ap.add_argument("--no-advisory", action="store_true", help="skip the advisory source scan")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per Lean/lake command")
+    ap.add_argument("--from-export", default=None, metavar="FILE",
+                    help="replay an untrusted Lean ndjson export (no .olean import, no project Lean)")
+    ap.add_argument("--export-first", action="store_true",
+                    help="export checked modules to ndjson, then replay with leanchecker --from-export")
+    ap.add_argument("--paranoid", action="store_true",
+                    help="also replay the export with leanchecker-paranoid --from-export")
+    ap.add_argument("--nanoda", action="store_true",
+                    help="also replay the export with nanoda_bin")
     ap.add_argument("--version", action="version", version="sorry-detect " + VERSION)
     return ap.parse_args(argv)
 
 
+def _allowlist(cfg, args):
+    allow = DEFAULT_ALLOW + list(cfg.get("allow", [])) + list(args.allow)
+    bad = sorted(set(allow) & NEVER_ALLOW)
+    if bad or any(classify(a) == "native_decide" for a in allow):
+        raise ToolError("these axioms cannot be allowlisted: %s" % ", ".join(bad or allow))
+    return list(dict.fromkeys(allow))
+
+
+def _score_axioms(decl, axs, allow):
+    extra = [a for a in axs if a not in allow]
+    return {"decl": decl, "status": "TRUSTS" if extra else "CLEAN", "axioms": axs,
+            "extra_axioms": extra, "kinds": sorted({classify(a) for a in extra}), "error": None}
+
+
+def execute_from_export(args, cfg, allow):
+    """Check an untrusted ndjson export without importing oleans or running project Lean."""
+    helper = _import_export_replay()
+    export_path = args.from_export or cfg.get("from_export")
+    if not export_path:
+        raise ToolError("--from-export needs a file")
+    if export_path.startswith("-"):
+        raise ToolError("refusing export path that starts with '-': %r" % export_path)
+    export_path = os.path.abspath(export_path)
+    project = args.project or cfg.get("project")
+    if project:
+        project = os.path.abspath(project)
+        if not os.path.isdir(project):
+            raise ToolError("project directory not found: %s" % project)
+    try:
+        parsed = helper.parse_export(export_path)
+    except helper.ExportError as e:
+        raise ToolError(str(e))
+    decls = list(args.decls) + list(cfg.get("decls", []))
+    if args.all_theorems or cfg.get("all_theorems"):
+        # Names still come from the export; --all-theorems only means "every theorem".
+        decls = []
+    if not decls:
+        decls = list(parsed["theorems"])
+        if not decls:
+            raise ToolError("no theorems found in export %s" % export_path)
+    check_names(decls, None)
+    results = []
+    for d in decls:
+        try:
+            axs = helper.axioms_of(parsed, d)
+        except helper.ExportError as e:
+            results.append({"decl": d, "status": "ERROR", "axioms": [], "extra_axioms": [],
+                            "kinds": [], "error": str(e)})
+            continue
+        results.append(_score_axioms(d, axs, allow))
+    advisory = None
+    if not args.no_advisory and project:
+        advisory = advisory_scan(project)
+    paranoid = bool(args.paranoid or cfg.get("paranoid"))
+    nanoda = bool(args.nanoda or cfg.get("nanoda"))
+    replay = replay_export_file(export_path, args.timeout, project=project, use_lake_env=False,
+                                paranoid=paranoid, nanoda=nanoda)
+    return project or os.getcwd(), allow, results, advisory, replay
+
+
 def execute(args):
     cfg = validate_config(load_config(args.config)) if args.config else {}
+    allow = _allowlist(cfg, args)
+    from_export = args.from_export or cfg.get("from_export")
+    if from_export:
+        args.from_export = from_export
+        return execute_from_export(args, cfg, allow)
+
     project = args.project or cfg.get("project") or "."
     project = os.path.abspath(project)
     if not os.path.isdir(project):
@@ -356,17 +632,12 @@ def execute(args):
         raise ToolError(refusal)
     if shutil.which("lake") is None:
         raise ToolError("`lake` not found on PATH (install elan, or add ~/.elan/bin)")
-    allow = DEFAULT_ALLOW + list(cfg.get("allow", [])) + list(args.allow)
-    bad = sorted(set(allow) & NEVER_ALLOW)
-    if bad or any(classify(a) == "native_decide" for a in allow):
-        raise ToolError("these axioms cannot be allowlisted: %s" % ", ".join(bad or allow))
-    allow = list(dict.fromkeys(allow))
     module = args.module or cfg.get("module")
     all_mods = args.all_theorems + list(cfg.get("all_theorems", []))
     decls = list(args.decls) + list(cfg.get("decls", []))
     targets = args.build_target + list(cfg.get("build_targets", []))
     if not decls and not all_mods:
-        raise ToolError("nothing to check: give DECL(s), --all-theorems MODULE, or --config")
+        raise ToolError("nothing to check: give DECL(s), --all-theorems MODULE, --from-export FILE, or --config")
     if decls and not module and not all_mods:
         raise ToolError("DECLs need a module to import: use --module MODULE (or --all-theorems)")
     check_names(decls, module)
@@ -398,13 +669,30 @@ def execute(args):
             results.append({"decl": d, "status": "ERROR", "axioms": [], "extra_axioms": [],
                             "kinds": [], "error": err})
             continue
-        extra = [a for a in axs if a not in allow]
-        results.append({"decl": d, "status": "TRUSTS" if extra else "CLEAN", "axioms": axs,
-                        "extra_axioms": extra,
-                        "kinds": sorted({classify(a) for a in extra}), "error": None})
+        results.append(_score_axioms(d, axs, allow))
     advisory = None if args.no_advisory else advisory_scan(project)
     mods = [m for _, m in todo if m] + list(all_mods)
-    replay = kernel_replay(project, mods, args.timeout)
+    export_first = bool(args.export_first or cfg.get("export_first"))
+    paranoid = bool(args.paranoid or cfg.get("paranoid"))
+    nanoda = bool(args.nanoda or cfg.get("nanoda"))
+    decls_by_mod = {}
+    for d, m in todo:
+        if m:
+            decls_by_mod.setdefault(m, []).append(d)
+    if export_first:
+        replay = kernel_replay_export_first(project, mods, decls_by_mod, args.timeout, paranoid, nanoda)
+    else:
+        replay = kernel_replay(project, mods, args.timeout)
+        # Lean v4.38+ leanchecker only accepts --from-export FILE.
+        if any(r["status"] == "INCONCLUSIVE" and "--from-export" in (r.get("detail") or "")
+               for r in replay):
+            replay = kernel_replay_export_first(project, mods, decls_by_mod, args.timeout,
+                                                paranoid, nanoda)
+        elif paranoid or nanoda:
+            extra = kernel_replay_export_first(project, mods, decls_by_mod, args.timeout,
+                                               paranoid, nanoda)
+            # Keep the --fresh verdicts, then add export-only extra kernels.
+            replay = replay + [e for e in extra if e.get("checker") != "leanchecker"]
     return project, allow, results, advisory, replay
 
 
@@ -438,11 +726,18 @@ def main(argv=None):
                 line += "  " + r["error"].replace("\n", " | ")
             print(line)
         if replay:
-            print("\nKernel replay (lake env leanchecker --fresh MODULE, includes imported modules):")
+            modes = sorted({r.get("mode") or "fresh" for r in replay})
+            if modes == ["from-export"]:
+                print("\nKernel replay (ndjson export, leanchecker --from-export):")
+            elif "from-export" in modes:
+                print("\nKernel replay (leanchecker --fresh MODULE, plus export replay when requested):")
+            else:
+                print("\nKernel replay (lake env leanchecker --fresh MODULE, includes imported modules):")
             for r in replay:
-                line = "  %s  %s" % (r["module"], r["status"])
+                label = r.get("checker") or "leanchecker"
+                line = "  %s  %s  %s" % (r["module"], label, r["status"])
                 if r["status"] == "REJECTED":
-                    line += "  kernel replay rejected this module or an import: " + r["detail"]
+                    line += "  kernel replay rejected this module or export: " + r["detail"]
                 elif r["status"] == "INCONCLUSIVE":
                     line += "  replay could not run (not a pass): " + r["detail"]
                 print(line)

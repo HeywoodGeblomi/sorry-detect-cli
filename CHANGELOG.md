@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (v0.2 direction)
+- Add export-first kernel replay: `--from-export FILE` checks an untrusted Lean ndjson export without importing `.olean`s or running project Lean commands.
+- Keep `leanchecker --fresh MODULE` on Lean v4.35–v4.37, and fall back to export replay when `leanchecker` only accepts `--from-export` (Lean v4.38.0-rc2).
+- Optional `--paranoid` and `--nanoda` replay the export with `leanchecker-paranoid` and `nanoda_bin`, reporting `OK` / `REJECTED` / `INCONCLUSIVE`.
+- Document the remaining gap against Andrew Sutherland's eight `constantterm/gln` checks in `docs/sutherland-gln-gap-audit.md`.
+
 ## v0.1.0 (2026-12-28)
 - First release of the CLI and composite GitHub Action, compared with sorry-detect v0.1.2 (`80a287772f996eef961200c33584f560fc0dbf55`).
 - Includes fresh kernel replay with `leanchecker --fresh` and the Lake git argument pre-check.

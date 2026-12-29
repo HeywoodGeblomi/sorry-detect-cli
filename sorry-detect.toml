@@ -6,3 +6,7 @@ decls = ["LucasMplus.A_eig"]    # declarations to check
 # all_theorems = ["MplusChain"] # or: check every theorem declared in these modules
 # allow = []                    # extra allowed axioms (added to propext, Classical.choice, Quot.sound)
 # build_targets = []            # extra `lake build` targets if the module is not a default target
+# from_export = "proof.ndjson"  # check an untrusted Lean ndjson export (no Lake, no project Lean)
+# export_first = false          # export checked declarations, then leanchecker --from-export
+# paranoid = false              # also run leanchecker-paranoid --from-export
+# nanoda = false                # also run nanoda_bin on the export
