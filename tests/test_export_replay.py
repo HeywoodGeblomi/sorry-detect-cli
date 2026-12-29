@@ -68,6 +68,8 @@ class ParserTests(unittest.TestCase):
     def test_classifiers(self) -> None:
         self.assertEqual(export_replay.classify_leanchecker(0, "Lean default kernel accepts the solution")[0], "OK")
         self.assertEqual(export_replay.classify_leanchecker(1, "Lean default kernel rejects the solution: x")[0], "REJECTED")
+        self.assertEqual(export_replay.classify_leanchecker(
+            1, "error: no default toolchain configured. run `elan default stable`")[0], "INCONCLUSIVE")
         self.assertEqual(export_replay.classify_leanchecker(None, "missing", missing_bin=True)[0], "INCONCLUSIVE")
         self.assertEqual(export_replay.classify_nanoda(0, "")[0], "OK")
         self.assertEqual(export_replay.classify_nanoda(1, "typechecker error")[0], "REJECTED")
@@ -122,21 +124,24 @@ class LiveExportTests(unittest.TestCase):
         )
 
     def test_live_clean_export_exit_0(self) -> None:
-        proc = self.run_cli("--from-export", str(self.clean), "LucasMplus.A_eig")
+        proc = self.run_cli("--project", str(ROOT / "testdata" / "a"),
+                            "--from-export", str(self.clean), "LucasMplus.A_eig")
         report = json.loads(proc.stdout)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(report["results"][0]["status"], "CLEAN")
         self.assertEqual(report["kernel_replay"][0]["status"], "OK")
 
     def test_live_sorry_export_exit_1(self) -> None:
-        proc = self.run_cli("--from-export", str(self.trust), "LucasMplus.A_eig")
+        proc = self.run_cli("--project", str(ROOT / "testdata" / "h"),
+                            "--from-export", str(self.trust), "LucasMplus.A_eig")
         report = json.loads(proc.stdout)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual(report["results"][0]["extra_axioms"], ["sorryAx"])
         self.assertEqual(report["kernel_replay"][0]["status"], "OK")
 
     def test_live_paranoid_and_nanoda(self) -> None:
-        proc = self.run_cli("--from-export", str(self.clean), "--paranoid", "--nanoda",
+        proc = self.run_cli("--project", str(ROOT / "testdata" / "a"),
+                            "--from-export", str(self.clean), "--paranoid", "--nanoda",
                             "LucasMplus.A_eig")
         report = json.loads(proc.stdout)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -242,6 +247,21 @@ print("Checked 1 declarations with no typechecker errors"); sys.exit(0)
         report = self.report(proc)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual(report["kernel_replay"][0]["status"], "REJECTED")
+
+    def test_elan_proxy_without_default_toolchain_is_not_a_reject(self) -> None:
+        elan_bin = self.root / "elan-home" / "bin"
+        elan_bin.mkdir(parents=True)
+        write_stub(elan_bin / "leanchecker", """#!/bin/sh
+echo "error: no default toolchain configured. run \\`elan default stable\\` to install & configure the latest Lean 4 stable release."
+exit 1
+""")
+        env = dict(self.env)
+        env["PATH"] = str(elan_bin) + os.pathsep + "/usr/bin:/bin"
+        env["ELAN_HOME"] = str(self.root / "elan-home")
+        proc = self.run_cli("--from-export", str(self.export), "demo", env=env)
+        report = self.report(proc)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(report["kernel_replay"][0]["status"], "INCONCLUSIVE")
 
     def test_missing_leanchecker_is_inconclusive_exit_2(self) -> None:
         (self.bin / "leanchecker").unlink()

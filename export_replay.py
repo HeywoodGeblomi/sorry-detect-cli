@@ -221,11 +221,28 @@ def axioms_of(parsed, decl_name):
     return axioms
 
 
+def _is_elan_proxy(path):
+    """True for elan shims in ~/.elan/bin, which fail when no default toolchain is set."""
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = Path(path)
+    elan_home = Path(os.environ.get("ELAN_HOME", Path.home() / ".elan"))
+    try:
+        resolved.relative_to((elan_home / "bin").resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def find_toolchain_bin(name, project=None):
-    """Locate a Lean checker binary without running Lake in an untrusted project."""
-    found = shutil.which(name)
-    if found:
-        return found
+    """Locate a Lean checker binary without running Lake in an untrusted project.
+
+    Prefer a real toolchain binary over an elan proxy. CI installs elan with
+    `--default-toolchain none`, so `~/.elan/bin/leanchecker` exits 1 with
+    "no default toolchain configured" even after Lake has installed the
+    project's toolchain.
+    """
     toolchain = None
     if project:
         tc = Path(project) / "lean-toolchain"
@@ -261,6 +278,12 @@ def find_toolchain_bin(name, project=None):
         seen.add(key)
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        cand = Path(directory) / name
+        if cand.is_file() and os.access(cand, os.X_OK) and not _is_elan_proxy(cand):
+            return str(cand)
     return None
 
 
@@ -277,6 +300,8 @@ def classify_leanchecker(rc, text, missing_bin=False):
         return "OK", first
     if re.search(r"usage:\s*leanchecker", text, re.I) or "Exactly one export file expected" in text:
         return "INCONCLUSIVE", "checker usage error (not a pass): " + first
+    if "no default toolchain configured" in text or "elan default" in text:
+        return "INCONCLUSIVE", "elan could not select a toolchain (not a pass): " + first
     if CHECKER_REJECT_RE.search(text) or rc == 1:
         return "REJECTED", first or ("checker exited %d" % rc)
     return "INCONCLUSIVE", "checker exited %d without a verdict: %s" % (rc, first)
