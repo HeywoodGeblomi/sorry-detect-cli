@@ -68,3 +68,4 @@ jobs:
       - run: python3 tests/test_release.py
       - run: python3 tests/run_tests.py
       - run: python3 tests/test_lake_git_precheck.py
+      - run: python3 tests/test_export_replay.py

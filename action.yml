@@ -4,10 +4,10 @@
 #   - uses: HeywoodGeblomi/sorry-detect-cli@v0.1.0
 #     with: { config: sorry-detect.toml }
 name: sorry-detect
-description: Check Lean declaration axioms against an allowlist and replay checked modules through the kernel.
+description: Check Lean declaration axioms against an allowlist and replay checked modules or an ndjson export through the kernel.
 inputs:
   config:
-    description: Path to a sorry-detect TOML config (project, module, decls, allow).
+    description: Path to a sorry-detect TOML config (project, module, decls, allow, from_export, paranoid, nanoda).
     required: false
     default: sorry-detect.toml
   working-directory:
